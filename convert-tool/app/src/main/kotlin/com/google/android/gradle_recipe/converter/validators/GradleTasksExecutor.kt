@@ -22,6 +22,7 @@ import java.io.BufferedOutputStream
 import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -79,9 +80,12 @@ class GradleTasksExecutor(
                         context.repoLocation?.let {
                             build.addArguments("-PinjectedMavenRepo=$it")
                         }
-                        context.javaHome?.let {
-                            build.setJavaHome(File(it))
-                            build.addArguments("-Porg.gradle.java.installations.paths=$it")
+                        val canonicalJavaHome = context.javaHome?.let { canonicalizeJavaHome(File(it)) }
+                        canonicalJavaHome?.let {
+                            build.setJavaHome(it)
+                            build.addArguments(
+                                "-Dorg.gradle.java.installations.paths=${it.absolutePath}"
+                            )
                         }
                         val environmentVariables = mutableMapOf<String, String>()
                         context.androidHome?.let {
@@ -113,6 +117,8 @@ class GradleTasksExecutor(
                                 "--offline",
                                 "--no-watch-fs",
                                 "-Dmaven.repo.local=${localMavenRepo}",
+                                "-Dorg.gradle.java.installations.auto-detect=false",
+                                "-Dorg.gradle.java.installations.auto-download=false",
                             )
                             build.setStandardError(stderr)
                             build.setStandardOutput(stdout)
@@ -165,6 +171,19 @@ class GradleTasksExecutor(
             System.clearProperty("gradle.user.home")
         } else {
             System.setProperty("gradle.user.home", previousGradleUserHome)
+        }
+    }
+
+    companion object {
+        @VisibleForTesting
+        fun canonicalizeJavaHome(javaHome: File): File {
+            // Bazel uses a symlink tree of files; follow a known file back to the real location.
+            val releaseFile = javaHome.toPath().resolve("release")
+            return if (Files.exists(releaseFile)) {
+                releaseFile.toRealPath().parent.toFile()
+            } else {
+                javaHome
+            }
         }
     }
 }

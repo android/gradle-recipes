@@ -20,8 +20,11 @@ import com.google.android.gradle_recipe.converter.context.Context
 import com.google.android.gradle_recipe.converter.converters.FullAgpVersion
 import com.google.android.gradle_recipe.converter.converters.ShortAgpVersion
 import com.google.common.truth.Truth.assertThat
+import java.nio.file.FileSystemException
 import java.nio.file.Files
 import java.nio.file.Path
+import kotlin.io.path.writeText
+import org.junit.Assume
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -30,6 +33,32 @@ class GradleTasksExecutorTest {
 
     @get:Rule
     val temporaryFolder = TemporaryFolder()
+
+    @Test
+    fun testCanonicalizeJavaHomeFollowsReleaseSymlink() {
+        val realJdkDir = temporaryFolder.newFolder("real_jdk").toPath()
+        val realReleaseFile = realJdkDir.resolve("release")
+        realReleaseFile.writeText("JAVA_VERSION=\"17.0.10\"")
+
+        val symlinkedJdkDir = temporaryFolder.newFolder("symlink_jdk").toPath()
+        try {
+            Files.createSymbolicLink(symlinkedJdkDir.resolve("release"), realReleaseFile)
+        } catch (e: FileSystemException) {
+            Assume.assumeNoException("Symlink creation requires elevated privileges on Windows", e)
+        } catch (e: UnsupportedOperationException) {
+            Assume.assumeNoException("Symlinks are not supported on this filesystem", e)
+        }
+
+        val canonical = GradleTasksExecutor.canonicalizeJavaHome(symlinkedJdkDir.toFile())
+        assertThat(canonical.canonicalFile).isEqualTo(realJdkDir.toFile().canonicalFile)
+    }
+
+    @Test
+    fun testCanonicalizeJavaHomeWithoutReleaseFileReturnsInput() {
+        val jdkDir = temporaryFolder.newFolder("plain_jdk")
+        val canonical = GradleTasksExecutor.canonicalizeJavaHome(jdkDir)
+        assertThat(canonical).isEqualTo(jdkDir)
+    }
 
     @Test
     fun testCloseCleansUpTempDirAndRestoresGradleUserHomeProperty() {
