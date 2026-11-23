@@ -17,13 +17,20 @@
 package com.google.android.gradle_recipe.converter.validators
 
 import com.google.android.gradle_recipe.converter.context.Context
-import org.gradle.tooling.BuildException
-import org.gradle.tooling.GradleConnector
+import com.google.common.annotations.VisibleForTesting
 import java.io.BufferedOutputStream
+import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Path
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.io.path.createTempDirectory
+import org.gradle.tooling.BuildException
+import org.gradle.tooling.GradleConnector
+import org.gradle.tooling.internal.consumer.DefaultGradleConnector
+
+private const val GRADLE_DAEMON_IDLE_TIME_SECONDS = 10
 
 /**
  * Executes Gradle tasks via GradleConnector API
@@ -33,19 +40,24 @@ import kotlin.io.path.createTempDirectory
  */
 class GradleTasksExecutor(
     projectDir: Path,
-    private val context: Context
-) {
+    private val context: Context,
+) : Closeable {
     private val connector: GradleConnector = GradleConnector.newConnector()
-    private val tempDir = createTempDir()
+    @VisibleForTesting val tempDir: Path = createTempDirectory()
+    @VisibleForTesting val gradleUserHome: File = tempDir.resolve("gradle_user_home").toFile()
+    private val previousGradleUserHome: String? = System.getProperty("gradle.user.home")
+    private val closed = AtomicBoolean(false)
+    private val shutdownHook = Thread { cleanup() }
 
     init {
+        Runtime.getRuntime().addShutdownHook(shutdownHook)
         connector.forProjectDirectory(projectDir.toFile())
         if (context.ci) {
-            connector.useGradleUserHomeDir(
-                tempDir.resolve("gradle_user_home")
-                    .toFile()
-                    .also { it.mkdirs() }
+            (connector as DefaultGradleConnector).daemonMaxIdleTime(
+                GRADLE_DAEMON_IDLE_TIME_SECONDS,
+                TimeUnit.SECONDS,
             )
+            connector.useGradleUserHomeDir(gradleUserHome.also { it.mkdirs() })
             // Workaround for issue https://github.com/gradle/gradle/issues/5188
             System.setProperty("gradle.user.home", "")
         }
@@ -55,6 +67,10 @@ class GradleTasksExecutor(
         val stderrFile = tempDir.resolve("stderr.txt").toFile()
         val stdoutFile = tempDir.resolve("stdout.txt").toFile()
         try {
+            if (context.ci) {
+                // Workaround for issue https://github.com/gradle/gradle/issues/5188
+                System.setProperty("gradle.user.home", "")
+            }
             BufferedOutputStream(FileOutputStream(stderrFile)).use { stderr ->
                 BufferedOutputStream(FileOutputStream(stdoutFile)).use { stdout ->
                     println("Executing tasks: $tasks")
@@ -95,6 +111,7 @@ class GradleTasksExecutor(
                                 "--info",
                                 "--stacktrace",
                                 "--offline",
+                                "--no-watch-fs",
                                 "-Dmaven.repo.local=${localMavenRepo}",
                             )
                             build.setStandardError(stderr)
@@ -119,12 +136,35 @@ class GradleTasksExecutor(
         }
     }
 
-    private fun createTempDir(): Path {
-        val tempDir = createTempDirectory()
-        // Delete temp dir when JVM shuts down
-        Runtime.getRuntime().addShutdownHook(
-            Thread { tempDir.toFile().deleteRecursively() }
-        )
-        return tempDir
+    override fun close() {
+        cleanup(removeShutdownHook = true)
+    }
+
+    private fun cleanup(removeShutdownHook: Boolean = false) {
+        if (!closed.compareAndSet(false, true)) return
+        if (removeShutdownHook) {
+            runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
+        }
+        if (context.ci) {
+            try {
+                if (gradleUserHome.exists()) {
+                    // Shut down the daemon so it doesn't hold the lock on any of the files.
+                    // Because this circumvents the connector we must set gradle.user.home for it to work.
+                    System.setProperty("gradle.user.home", gradleUserHome.absolutePath)
+                    runCatching { DefaultGradleConnector.close() }
+                }
+            } finally {
+                restoreGradleUserHomeProperty()
+            }
+        }
+        runCatching { tempDir.toFile().deleteRecursively() }
+    }
+
+    private fun restoreGradleUserHomeProperty() {
+        if (previousGradleUserHome == null) {
+            System.clearProperty("gradle.user.home")
+        } else {
+            System.setProperty("gradle.user.home", previousGradleUserHome)
+        }
     }
 }
