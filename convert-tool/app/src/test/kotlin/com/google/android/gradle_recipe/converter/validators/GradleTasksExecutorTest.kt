@@ -118,6 +118,37 @@ class GradleTasksExecutorTest {
         }
     }
 
+    @Test
+    fun testBuildCiArgumentsOnlyPassesCliFlags() {
+        val args = GradleTasksExecutor.buildCiArguments("/tmp/local_maven_repo")
+        assertThat(args).containsExactly(
+            "--info",
+            "--stacktrace",
+            "--offline",
+            "-Dmaven.repo.local=/tmp/local_maven_repo",
+        )
+    }
+
+    @Test
+    fun testWriteCiGradlePropertiesPropagatesToCompositeBuilds() {
+        val gradleUserHome = temporaryFolder.newFolder("gradle_user_home")
+        val jdkDir = temporaryFolder.newFolder("jdk17")
+        GradleTasksExecutor.writeCiGradleProperties(gradleUserHome, jdkDir)
+
+        val propertiesText = gradleUserHome.resolve("gradle.properties").readText()
+        assertThat(propertiesText)
+            .contains("org.gradle.jvmargs=-Xmx1536m -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8")
+        assertThat(propertiesText).contains("org.gradle.vfs.watch=false")
+        assertThat(propertiesText).contains("org.gradle.workers.max=2")
+        assertThat(propertiesText).contains("kotlin.compiler.execution.strategy=in-process")
+        assertThat(propertiesText).contains("kotlin.incremental=false")
+        assertThat(propertiesText).contains("org.gradle.java.installations.auto-detect=false")
+        assertThat(propertiesText).contains("org.gradle.java.installations.auto-download=false")
+        assertThat(propertiesText)
+            .contains("org.gradle.java.installations.paths=${jdkDir.invariantSeparatorsPath}")
+        assertThat(propertiesText).doesNotContain("org.gradle.caching=")
+    }
+
     private fun createFakeContext(ci: Boolean): Context =
         object : Context {
             override val versionMappings: Map<ShortAgpVersion, Context.VersionInfo> = emptyMap()

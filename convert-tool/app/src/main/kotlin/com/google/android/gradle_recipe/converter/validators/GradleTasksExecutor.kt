@@ -58,7 +58,9 @@ class GradleTasksExecutor(
                 GRADLE_DAEMON_IDLE_TIME_SECONDS,
                 TimeUnit.SECONDS,
             )
-            connector.useGradleUserHomeDir(gradleUserHome.also { it.mkdirs() })
+            val canonicalJavaHome = context.javaHome?.let { canonicalizeJavaHome(File(it)) }
+            writeCiGradleProperties(gradleUserHome, canonicalJavaHome)
+            connector.useGradleUserHomeDir(gradleUserHome)
             // Workaround for issue https://github.com/gradle/gradle/issues/5188
             System.setProperty("gradle.user.home", "")
         }
@@ -83,9 +85,11 @@ class GradleTasksExecutor(
                         val canonicalJavaHome = context.javaHome?.let { canonicalizeJavaHome(File(it)) }
                         canonicalJavaHome?.let {
                             build.setJavaHome(it)
-                            build.addArguments(
-                                "-Dorg.gradle.java.installations.paths=${it.absolutePath}"
-                            )
+                            if (!context.ci) {
+                                build.addArguments(
+                                    "-Dorg.gradle.java.installations.paths=${it.absolutePath}"
+                                )
+                            }
                         }
                         val environmentVariables = mutableMapOf<String, String>()
                         context.androidHome?.let {
@@ -111,15 +115,7 @@ class GradleTasksExecutor(
                                     .toFile()
                                     .also { it.mkdirs() }
                                     .absolutePath
-                            build.addArguments(
-                                "--info",
-                                "--stacktrace",
-                                "--offline",
-                                "--no-watch-fs",
-                                "-Dmaven.repo.local=${localMavenRepo}",
-                                "-Dorg.gradle.java.installations.auto-detect=false",
-                                "-Dorg.gradle.java.installations.auto-download=false",
-                            )
+                            build.addArguments(buildCiArguments(localMavenRepo))
                             build.setStandardError(stderr)
                             build.setStandardOutput(stdout)
                         }
@@ -184,6 +180,56 @@ class GradleTasksExecutor(
             } else {
                 javaHome
             }
+        }
+
+        /**
+         * Returns CLI-only Gradle arguments for one-off CI recipe builds.
+         *
+         * Gradle and Kotlin properties that must also apply to composite included builds (such as
+         * `includeBuild("build-logic")`) are written once to `<gradleUserHome>/gradle.properties`
+         * via [writeCiGradleProperties] rather than duplicated as CLI flags here.
+         */
+        @VisibleForTesting
+        fun buildCiArguments(localMavenRepo: String): List<String> =
+            listOf(
+                "--info",
+                "--stacktrace",
+                "--offline",
+                "-Dmaven.repo.local=$localMavenRepo",
+            )
+
+        /**
+         * Writes CI Gradle and Kotlin settings to `<gradleUserHome>/gradle.properties`.
+         *
+         * Each CI recipe validation executes a single cold Gradle build in a disposable
+         * [gradleUserHome]. `<gradleUserHome>/gradle.properties` takes precedence over
+         * project-level `gradle.properties` and is loaded by both the root project and composite
+         * included builds (such as `includeBuild("build-logic")`) across all tested Gradle 8.x and
+         * 9.x versions (including Gradle 8.0–8.7, which ignore
+         * `-Dorg.gradle.java.installations.paths`), ensuring consistent in-process non-incremental
+         * Kotlin compilation (`kotlin.compiler.execution.strategy=in-process`,
+         * `kotlin.incremental=false`), bounded daemon heap/workers, disabled VFS watching, and
+         * hermetic Java toolchain settings without duplicating them as CLI flags.
+         */
+        @VisibleForTesting
+        fun writeCiGradleProperties(
+            gradleUserHome: File,
+            canonicalJavaHome: File?,
+        ) {
+            gradleUserHome.mkdirs()
+            val lines = mutableListOf(
+                "org.gradle.jvmargs=-Xmx1536m -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8",
+                "org.gradle.vfs.watch=false",
+                "org.gradle.workers.max=2",
+                "kotlin.compiler.execution.strategy=in-process",
+                "kotlin.incremental=false",
+                "org.gradle.java.installations.auto-detect=false",
+                "org.gradle.java.installations.auto-download=false",
+            )
+            canonicalJavaHome?.let {
+                lines.add("org.gradle.java.installations.paths=${it.invariantSeparatorsPath}")
+            }
+            gradleUserHome.resolve("gradle.properties").writeText(lines.joinToString("\n") + "\n")
         }
     }
 }
