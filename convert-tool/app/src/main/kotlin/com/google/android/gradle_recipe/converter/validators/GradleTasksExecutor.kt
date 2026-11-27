@@ -17,13 +17,21 @@
 package com.google.android.gradle_recipe.converter.validators
 
 import com.google.android.gradle_recipe.converter.context.Context
-import org.gradle.tooling.BuildException
-import org.gradle.tooling.GradleConnector
+import com.google.common.annotations.VisibleForTesting
 import java.io.BufferedOutputStream
+import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.io.path.createTempDirectory
+import org.gradle.tooling.BuildException
+import org.gradle.tooling.GradleConnector
+import org.gradle.tooling.internal.consumer.DefaultGradleConnector
+
+private const val GRADLE_DAEMON_IDLE_TIME_SECONDS = 10
 
 /**
  * Executes Gradle tasks via GradleConnector API
@@ -33,19 +41,26 @@ import kotlin.io.path.createTempDirectory
  */
 class GradleTasksExecutor(
     projectDir: Path,
-    private val context: Context
-) {
+    private val context: Context,
+) : Closeable {
     private val connector: GradleConnector = GradleConnector.newConnector()
-    private val tempDir = createTempDir()
+    @VisibleForTesting val tempDir: Path = createTempDirectory()
+    @VisibleForTesting val gradleUserHome: File = tempDir.resolve("gradle_user_home").toFile()
+    private val previousGradleUserHome: String? = System.getProperty("gradle.user.home")
+    private val closed = AtomicBoolean(false)
+    private val shutdownHook = Thread { cleanup() }
 
     init {
+        Runtime.getRuntime().addShutdownHook(shutdownHook)
         connector.forProjectDirectory(projectDir.toFile())
         if (context.ci) {
-            connector.useGradleUserHomeDir(
-                tempDir.resolve("gradle_user_home")
-                    .toFile()
-                    .also { it.mkdirs() }
+            (connector as DefaultGradleConnector).daemonMaxIdleTime(
+                GRADLE_DAEMON_IDLE_TIME_SECONDS,
+                TimeUnit.SECONDS,
             )
+            val canonicalJavaHome = context.javaHome?.let { canonicalizeJavaHome(File(it)) }
+            writeCiGradleProperties(gradleUserHome, canonicalJavaHome)
+            connector.useGradleUserHomeDir(gradleUserHome)
             // Workaround for issue https://github.com/gradle/gradle/issues/5188
             System.setProperty("gradle.user.home", "")
         }
@@ -55,6 +70,10 @@ class GradleTasksExecutor(
         val stderrFile = tempDir.resolve("stderr.txt").toFile()
         val stdoutFile = tempDir.resolve("stdout.txt").toFile()
         try {
+            if (context.ci) {
+                // Workaround for issue https://github.com/gradle/gradle/issues/5188
+                System.setProperty("gradle.user.home", "")
+            }
             BufferedOutputStream(FileOutputStream(stderrFile)).use { stderr ->
                 BufferedOutputStream(FileOutputStream(stdoutFile)).use { stdout ->
                     println("Executing tasks: $tasks")
@@ -63,9 +82,14 @@ class GradleTasksExecutor(
                         context.repoLocation?.let {
                             build.addArguments("-PinjectedMavenRepo=$it")
                         }
-                        context.javaHome?.let {
-                            build.setJavaHome(File(it))
-                            build.addArguments("-Porg.gradle.java.installations.paths=$it")
+                        val canonicalJavaHome = context.javaHome?.let { canonicalizeJavaHome(File(it)) }
+                        canonicalJavaHome?.let {
+                            build.setJavaHome(it)
+                            if (!context.ci) {
+                                build.addArguments(
+                                    "-Dorg.gradle.java.installations.paths=${it.absolutePath}"
+                                )
+                            }
                         }
                         val environmentVariables = mutableMapOf<String, String>()
                         context.androidHome?.let {
@@ -91,12 +115,7 @@ class GradleTasksExecutor(
                                     .toFile()
                                     .also { it.mkdirs() }
                                     .absolutePath
-                            build.addArguments(
-                                "--info",
-                                "--stacktrace",
-                                "--offline",
-                                "-Dmaven.repo.local=${localMavenRepo}",
-                            )
+                            build.addArguments(buildCiArguments(localMavenRepo))
                             build.setStandardError(stderr)
                             build.setStandardOutput(stdout)
                         }
@@ -119,12 +138,98 @@ class GradleTasksExecutor(
         }
     }
 
-    private fun createTempDir(): Path {
-        val tempDir = createTempDirectory()
-        // Delete temp dir when JVM shuts down
-        Runtime.getRuntime().addShutdownHook(
-            Thread { tempDir.toFile().deleteRecursively() }
-        )
-        return tempDir
+    override fun close() {
+        cleanup(removeShutdownHook = true)
+    }
+
+    private fun cleanup(removeShutdownHook: Boolean = false) {
+        if (!closed.compareAndSet(false, true)) return
+        if (removeShutdownHook) {
+            runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
+        }
+        if (context.ci) {
+            try {
+                if (gradleUserHome.exists()) {
+                    // Shut down the daemon so it doesn't hold the lock on any of the files.
+                    // Because this circumvents the connector we must set gradle.user.home for it to work.
+                    System.setProperty("gradle.user.home", gradleUserHome.absolutePath)
+                    runCatching { DefaultGradleConnector.close() }
+                }
+            } finally {
+                restoreGradleUserHomeProperty()
+            }
+        }
+        runCatching { tempDir.toFile().deleteRecursively() }
+    }
+
+    private fun restoreGradleUserHomeProperty() {
+        if (previousGradleUserHome == null) {
+            System.clearProperty("gradle.user.home")
+        } else {
+            System.setProperty("gradle.user.home", previousGradleUserHome)
+        }
+    }
+
+    companion object {
+        @VisibleForTesting
+        fun canonicalizeJavaHome(javaHome: File): File {
+            // Bazel uses a symlink tree of files; follow a known file back to the real location.
+            val releaseFile = javaHome.toPath().resolve("release")
+            return if (Files.exists(releaseFile)) {
+                releaseFile.toRealPath().parent.toFile()
+            } else {
+                javaHome
+            }
+        }
+
+        /**
+         * Returns CLI-only Gradle arguments for one-off CI recipe builds.
+         *
+         * Gradle and Kotlin properties that must also apply to composite included builds (such as
+         * `includeBuild("build-logic")`) are written once to `<gradleUserHome>/gradle.properties`
+         * via [writeCiGradleProperties] rather than duplicated as CLI flags here.
+         */
+        @VisibleForTesting
+        fun buildCiArguments(localMavenRepo: String): List<String> =
+            listOf(
+                "--info",
+                "--stacktrace",
+                "--offline",
+                "-Dmaven.repo.local=$localMavenRepo",
+            )
+
+        /**
+         * Writes CI Gradle and Kotlin settings to `<gradleUserHome>/gradle.properties`.
+         *
+         * Each CI recipe validation executes a single cold Gradle build in a disposable
+         * [gradleUserHome]. `<gradleUserHome>/gradle.properties` takes precedence over
+         * project-level `gradle.properties` and is loaded by both the root project and composite
+         * included builds (such as `includeBuild("build-logic")`) across all tested Gradle 8.x and
+         * 9.x versions (including Gradle 8.0–8.7, which ignore
+         * `-Dorg.gradle.java.installations.paths`), ensuring consistent in-process non-incremental
+         * Kotlin compilation (`kotlin.compiler.execution.strategy=in-process`,
+         * `kotlin.incremental=false`), bounded daemon heap/workers, disabled VFS watching, and
+         * hermetic Java toolchain settings without duplicating them as CLI flags.
+         */
+        @VisibleForTesting
+        fun writeCiGradleProperties(
+            gradleUserHome: File,
+            canonicalJavaHome: File?,
+        ) {
+            gradleUserHome.mkdirs()
+            val lines = mutableListOf(
+                "org.gradle.jvmargs=-Xmx1536m -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8",
+                "org.gradle.vfs.watch=false",
+                "org.gradle.workers.max=2",
+                "kotlin.compiler.execution.strategy=in-process",
+                "kotlin.incremental=false",
+                "org.gradle.java.installations.auto-detect=false",
+                "org.gradle.java.installations.auto-download=false",
+            )
+            canonicalJavaHome?.let {
+                lines.add("org.gradle.java.installations.paths=${it.invariantSeparatorsPath}")
+            }
+            gradleUserHome.resolve("gradle.properties").writeText(lines.joinToString("\n") + "\n")
+        }
     }
 }

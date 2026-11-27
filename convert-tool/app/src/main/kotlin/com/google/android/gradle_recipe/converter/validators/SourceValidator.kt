@@ -79,25 +79,32 @@ class SourceValidator(
             strictVersionCheck = !context.ci
         )
 
-        val destinationFolder = createTempDirectory().also { it.toFile().deleteOnExit() }
+        val destinationFolder = createTempDirectory()
+        try {
+            val conversionResult = recipeConverter.convert(
+                source = from,
+                destination = destinationFolder,
+                overwrite = false
+            )
 
-        val conversionResult = recipeConverter.convert(
-            source = from, destination = destinationFolder
-        )
+            // the recipe destination is inside destinationFolder
+            val recipeFolder =
+                destinationFolder.resolve(conversionResult.recipeData.destinationFolder)
 
-        // the recipe destination is inside destinationFolder
-        val recipeFolder = destinationFolder.resolve(conversionResult.recipeData.destinationFolder)
+            if (conversionResult.resultMode == ResultMode.SUCCESS) {
+                println("Validating: Recipe $name ($recipeFolder) with AGP: $agpVersion and Gradle: $gradleVersion")
+                GradleTasksExecutor(recipeFolder, context).use { tasksExecutor ->
+                    tasksExecutor.executeTasks(conversionResult.recipeData.tasks)
 
-        if (conversionResult.resultMode == ResultMode.SUCCESS) {
-            println("Validating: Recipe $name ($recipeFolder) with AGP: $agpVersion and Gradle: $gradleVersion")
-            val tasksExecutor = GradleTasksExecutor(recipeFolder, context)
-            tasksExecutor.executeTasks(conversionResult.recipeData.tasks)
-
-            if (conversionResult.recipeData.validationTasks != null) {
-                tasksExecutor.executeTasks(conversionResult.recipeData.validationTasks)
+                    if (conversionResult.recipeData.validationTasks != null) {
+                        tasksExecutor.executeTasks(conversionResult.recipeData.validationTasks)
+                    }
+                }
             }
-        }
 
-        return conversionResult.resultMode
+            return conversionResult.resultMode
+        } finally {
+            runCatching { destinationFolder.toFile().deleteRecursively() }
+        }
     }
 }

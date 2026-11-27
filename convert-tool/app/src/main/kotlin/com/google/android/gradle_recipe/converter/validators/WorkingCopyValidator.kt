@@ -36,13 +36,19 @@ class WorkingCopyValidator(
 ) {
 
     fun validate(recipeSource: Path): ResultMode {
-        val recipeValidator = SourceValidator(context, agpVersion = null)
-        return recipeValidator.validate(convertToSourceOfTruth(recipeSource), recipeSource.name)
+        val destination: Path = createTempDirectory()
+        try {
+            val recipeValidator = SourceValidator(context, agpVersion = null)
+            return recipeValidator.validate(
+                convertToSourceOfTruth(recipeSource, destination),
+                recipeSource.name
+            )
+        } finally {
+            runCatching { destination.toFile().deleteRecursively() }
+        }
     }
 
-    private fun convertToSourceOfTruth(from: Path): Path {
-        val destination: Path = createTempDirectory().also { it.toFile().deleteOnExit() }
-
+    private fun convertToSourceOfTruth(from: Path, destination: Path): Path {
         val convertToSourceTruth = RecipeConverter(
             context = context,
             agpVersion = null,
