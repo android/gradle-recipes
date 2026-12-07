@@ -1,6 +1,6 @@
 load("//tools/base/bazel:kotlin.bzl", "kotlin_library", "kotlin_test")
 load("//tools/base/bazel:maven.bzl", "maven_repository")
-load("//tools/base/build-system/integration-test:common-dependencies.bzl", "KGP_1_8_10", "KGP_1_9_22", "KGP_2_1_20", "KGP_2_2_0", "KGP_2_2_10", "KGP_2_2_21", "KGP_2_3_10", "KGP_2_4_0", "KGP_2_4_10")
+load("//tools/base/build-system/integration-test:common-dependencies.bzl", "KGP_1_8_10", "KGP_1_9_22", "KGP_2_1_20", "KGP_2_2_0", "KGP_2_2_10", "KGP_2_2_21", "KGP_2_3_10", "KGP_2_4_0", "KGP_2_4_10", "KGP_2_4_21")
 load("//tools/base/common:version.bzl", "DEV_AGP_MAJOR_MINOR")
 load(":recipes.bzl", "recipe_test_suite")
 
@@ -60,6 +60,12 @@ maven_repository(
     artifacts = [
         "@maven//:org.jetbrains.kotlin.kotlin-test-junit_2.3.10",
     ],
+    visibility = [":__subpackages__"],
+)
+
+maven_repository(
+    name = "kotlin_2_4_21",
+    artifacts = KGP_2_4_21,
     visibility = [":__subpackages__"],
 )
 
