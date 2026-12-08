@@ -4,7 +4,11 @@ This recipe shows how to use test fixtures with Android projects.
 
 ---
 
-**Be Aware:** we don't support writing test-fixtures in Kotlin for AGP versions up to 8.4, only Java
+**Be Aware:** starting with AGP 9.0, test fixtures can be written in Kotlin out of the box thanks to
+built-in Kotlin support (unless it is disabled with `android.builtInKotlin=false`). With earlier AGP
+versions, Kotlin test fixtures require the experimental
+`android.experimental.enableTestFixturesKotlinSupport=true` Gradle property together with the Kotlin
+Android plugin, and up to AGP 8.4 test fixtures can only be written in Java.
 
 ---
 Recipe has the following module structure:
@@ -26,7 +30,7 @@ Test dependency must be declared in Gradle script to target the fixture artifact
 
 You can check details of logic we test in [ViewModel](app/src/main/kotlin/ViewModel.kt),
 test itself in [ViewModelTest](app/src/test/kotlin/ViewModelTest.kt) and 
-fixture [UserRepoFixture](lib/src/testFixtures/java/UserRepoFixture.java).
+fixture [UserRepoFixture](lib/src/testFixtures/kotlin/UserRepoFixture.kt).
 
 ## To Run
 To execute example and run tests you need to enter command:
